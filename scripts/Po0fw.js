@@ -43,6 +43,8 @@
  * - Surge 指定代理 HTTP HEAD 连通性测试，失败后限次重新加白
  * - 结构化运行日志（时间、触发来源、每轮 API/代理检测/重试）
  * - 日志级别和最近 20 次运行摘要（不会保存 token）
+ * - 先 GET 只读查询，当前 IP 已在白名单时不再 POST 加白（避免 HTTP 429 限流）
+ * - 加白返回 429 后按 Retry-After（默认 10 分钟）冷却，冷却期内不再请求加白
  */
 
 
@@ -62,6 +64,10 @@ var HIST_WINDOW_MS = 24 * 3600 * 1000;
 // HTTP 重试
 var HTTP_RETRY = 3;
 var HTTP_RETRY_DELAY_MS = 1500;
+
+// 加白接口限流（HTTP 429）后的冷却时间；服务端返回 Retry-After 时以其为准
+var ADD_COOLDOWN_MS = 10 * 60 * 1000;
+var MAX_ADD_COOLDOWN_MS = 60 * 60 * 1000;
 
 // network-changed 后等待网络稳定
 var NETWORK_CHANGED_DELAY_MS = 1500;
@@ -480,6 +486,7 @@ function httpRequestOnce(
 
             resolve({
               body: resp.body,
+              headers: resp.headers || null,
               status:
                 resp.statusCode ||
                 resp.status
@@ -530,6 +537,9 @@ function httpRequestOnce(
               resolve({
 
                 body: body,
+
+                headers:
+                  (response && response.headers) || null,
 
                 status:
                   response &&
@@ -672,7 +682,7 @@ function httpRequest(
 
   var httpStartedAt = Date.now();
   var tag = logTag || "po0 API";
-  logEvent("DETAIL", "API/HTTP", tag + " 底层 POST 尝试 " + attempt + "/" + HTTP_RETRY +
+  logEvent("DETAIL", "API/HTTP", tag + " 底层 " + method + " 尝试 " + attempt + "/" + HTTP_RETRY +
     " policy=" + (isSurge ? "DIRECT" : "由客户端路由决定") +
     " timeout=" + (REQUEST_TIMEOUT === null ? "默认" : REQUEST_TIMEOUT));
 
@@ -1116,19 +1126,37 @@ function wasCellular(
  * API 调用
  * ======================================================= */
 
+function parseRetryAfter(headers) {
+  if (!headers || typeof headers !== "object") return null;
+  var raw = null;
+  for (var k in headers) {
+    if (String(k).toLowerCase() === "retry-after") { raw = headers[k]; break; }
+  }
+  if (raw === null || raw === undefined) return null;
+  raw = String(raw).trim();
+  var ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+  if (!isFinite(ms) || ms <= 0) return null;
+  return Math.min(ms, MAX_ADD_COOLDOWN_MS);
+}
+
+
 function apiCall(
   token,
   slot,
-  logTag
+  logTag,
+  mode
 ) {
+
+  var isQuery = mode === "query";
 
   var url =
     API_BASE +
     encodeURIComponent(token) +
-    "/add";
+    (isQuery ? "" : "/add");
 
 
   if (
+    !isQuery &&
     slot !== null &&
     slot !== undefined &&
     slot !== ""
@@ -1142,7 +1170,12 @@ function apiCall(
   }
 
 
-  var opts = {
+  var opts = isQuery
+    ? {
+      url: url,
+      headers: { Accept: "application/json" }
+    }
+    : {
 
     url: url,
 
@@ -1179,7 +1212,7 @@ function apiCall(
 
 
   return httpRequest(
-    "POST",
+    isQuery ? "GET" : "POST",
     opts,
     1,
     logTag
@@ -1206,6 +1239,18 @@ function apiCall(
           );
 
       } catch (e) {}
+
+
+      if (
+        isQuery &&
+        (r.status === 401 || r.status === 403)
+      ) {
+
+        return {
+          error: "查询失败：认证失败，请检查 token",
+          httpStatus: r.status
+        };
+      }
 
 
       /*
@@ -1300,7 +1345,11 @@ function apiCall(
           currentIp:
             data &&
             data.currentIp,
-          httpStatus: r.status
+          httpStatus: r.status,
+          retryAfterMs:
+            r.status === 429
+              ? parseRetryAfter(r.headers)
+              : null
         };
       }
 
@@ -1466,15 +1515,92 @@ function ensureWhitelisted(
   };
 
 
+  var kvCooldown =
+    STORE_PREFIX +
+    "cooldown_" +
+    tokenId;
+
+  var tag = "token#" + (index + 1);
+
+  ctx.posted = false;
+
+
   /*
-   * 服务端对重复 IP 幂等，
-   * 无需提前 GET 查询。
+   * 服务端虽然对重复 IP 幂等，但每次 POST /add
+   * 都会计入限流（HTTP 429 Too many firewall update attempts）。
+   * 因此先 GET 只读查询，已在白名单就不再 POST。
    */
 
   return apiCall(
     item.token,
     item.slot,
-    "token#" + (index + 1)
+    tag + " 查询",
+    "query"
+  ).then(
+    function (q) {
+
+      if (q.applied) {
+
+        logEvent("DETAIL", "加白/查询", tag + " 当前出口 " + (q.currentIp || "-") +
+          " 已在白名单，跳过 POST 加白");
+        q.alreadyListed = true;
+        return q;
+      }
+
+      var until = Number(storeRead(kvCooldown)) || 0;
+      var now = Date.now();
+
+      if (until > now) {
+
+        var mins = Math.max(1, Math.ceil((until - now) / 60000));
+        logEvent("WARN", "加白/冷却", tag + " 上次加白被限流，冷却中，约 " + mins +
+          " 分钟后再试；本轮不请求加白");
+        return {
+          error: "加白接口限流冷却中，约 " + mins + " 分钟后自动重试",
+          rateLimited: true,
+          cooling: true,
+          currentIp: q.currentIp,
+          enabled: q.enabled,
+          whitelist: q.whitelist,
+          slotOf: q.slotOf,
+          limit: q.limit,
+          httpStatus: q.httpStatus || null
+        };
+      }
+
+      if (q.error) {
+        logEvent("WARN", "加白/查询", tag + " 只读查询失败（" + q.error + "），改为直接加白");
+      } else {
+        logEvent("DETAIL", "加白/查询", tag + " 当前出口 " + (q.currentIp || "-") +
+          " 不在白名单，开始加白");
+      }
+
+      ctx.posted = true;
+
+      return apiCall(
+        item.token,
+        item.slot,
+        tag
+      ).then(function (st) {
+
+        if (st.httpStatus === 429) {
+
+          var wait = st.retryAfterMs || ADD_COOLDOWN_MS;
+          storeWrite(String(Date.now() + wait), kvCooldown);
+          st.rateLimited = true;
+          st.error = "加白接口限流（HTTP 429），" +
+            Math.max(1, Math.ceil(wait / 60000)) + " 分钟内不再重复请求";
+          if (!st.currentIp) st.currentIp = q.currentIp;
+          logEvent("WARN", "加白/限流", tag + " HTTP 429，写入冷却 " + wait + "ms");
+
+        } else if (st.applied && until) {
+
+          storeWrite("", kvCooldown);
+        }
+
+        return st;
+      });
+    }
   ).then(
     function (st) {
 
@@ -1590,6 +1716,7 @@ function testProxyConnection(config) {
 
 function ensureAndVerify(item, index, config) {
   var requests = 0;
+  var posts = 0;
   var tag = "token#" + (index + 1);
   var maxRequests = config.enabled ? config.retryCount + 1 : 1;
   var slotLabel = item.slot === null || item.slot === undefined ? "auto" : String(item.slot);
@@ -1597,10 +1724,12 @@ function ensureAndVerify(item, index, config) {
     requests++;
     var attemptStartedAt = Date.now();
     logEvent("DETAIL", "加白/开始", tag + " 第 " + requests + "/" + maxRequests +
-      " 轮；POST /api/firewall/[REDACTED]/add；slot=" + slotLabel +
+      " 轮；先 GET 查询，必要时 POST /api/firewall/[REDACTED]/add；slot=" + slotLabel +
       "；加白 API 策略=" + (isSurge ? "DIRECT" : "客户端路由"));
     return ensureWhitelisted(item, index).then(function (ctx) {
-      ctx.addRequests = requests;
+      if (ctx.posted) posts++;
+      ctx.addRequests = posts;
+      ctx.rounds = requests;
       ctx.proxyConfigured = config.enabled;
       ctx.proxyName = config.proxy;
       var st = ctx.st || {};
@@ -1657,7 +1786,7 @@ function ensureAndVerify(item, index, config) {
           return ctx;
         }
         logEvent("BRIEF", "重试", "⚠️ " + config.proxy + " 连接失败，准备第 " +
-          (requests + 1) + "/" + maxRequests + " 次加白");
+          (requests + 1) + "/" + maxRequests + " 轮检查加白");
         logEvent("WARN", "流程/重试", tag + " 节点仍不可用，" +
           PROXY_RETRY_DELAY_MS + "ms 后重新请求 po0 加白；下一轮 " +
           (requests + 1) + "/" + maxRequests);
@@ -1690,7 +1819,8 @@ function briefResult(results, config, okCount) {
     var st = ctx.st || {}, p = ctx.proxyTest;
     var success = !!st.applied && (!config.enabled || (p && p.ok));
     var line = (results.length > 1 ? "#" + (index + 1) + " " : "") +
-      (success ? "加白成功" : (st.applied ? "代理不通（已加白）" : "加白失败"));
+      (success ? (st.alreadyListed && !ctx.addRequests ? "已在白名单" : "加白成功") :
+        (st.applied ? "代理不通（已加白）" : (st.cooling ? "加白暂停" : "加白失败")));
     if (st.currentIp) line += " · 出口 " + st.currentIp;
     if (st.whitelist && st.limit !== undefined) line += " · 白名单 " + st.whitelist.length + "/" + st.limit;
     if (!st.applied) line += "（" + (st.error || "服务器未确认生效") + "）";
@@ -2382,7 +2512,10 @@ if (logLevelError || proxyConfig.error) {
        */
 
       var totalDuration = Date.now() - RUN_STARTED_AT;
-      var needNotify = changed || !allOk;
+      var onlyCooling = !allOk && results.every(function (r) {
+        return (r.st && r.st.applied) || (r.st && r.st.cooling);
+      });
+      var needNotify = changed || (!allOk && !onlyCooling);
       logEvent("BRIEF", "结果", briefResult(results, proxyConfig, okCount));
       logEvent(allOk ? "INFO" : "WARN", "本轮汇总",
         "trigger=" + RUN_TRIGGER + " passed=" + okCount + "/" + results.length +
