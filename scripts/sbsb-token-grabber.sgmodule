@@ -1,0 +1,9 @@
+#!name=烧饼论坛 Token 抓取
+#!desc=自动抓取 sb.sb 请求里的 access_token（Authorization: Bearer）和 OAuth 请求里的 client_id，存入 Surge 持久化存储并弹通知。把下面 script-path 换成你托管的 sbsb-token.js 原始地址。
+#!category=抓包
+
+[MITM]
+hostname = %APPEND% sb.sb
+
+[Script]
+sbsb-token-grabber = type=http-request,pattern=^https?:\/\/sb\.sb\/,requires-body=1,max-size=-1,script-path=https://raw.githubusercontent.com/mozisen/surge/refs/heads/main/scripts/sbsb-token.js,timeout=10
